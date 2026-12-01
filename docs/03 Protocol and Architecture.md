@@ -31,11 +31,13 @@ The Python protocol parser rejects malformed or out-of-range records. A missing 
 
 ## Timing and display
 
-- Arduino reports approximately every 2.5 seconds, with non-blocking sound sampling in 250 ms windows.
-- Python bridge logs each accepted serial record and attempts cloud updates at intervals of at least 20 seconds.
-- Hosted overview reads a shorter recent sample set (up to 160 records) to reduce rendering work; Data History loads a larger set on demand (up to 800).
-- The hosted backend caches recent ThingSpeak reads for about 10 seconds. A recent cloud value may therefore be tens of seconds behind the Arduino and must not be described as instant streaming.
-- A disconnected bridge does not prevent viewing already stored history, but the dashboard must label stale data accordingly.
+- The Arduino reports approximately every 2.5 seconds, with non-blocking sound sampling in 250 ms windows. The bridge validates each `DATA` record and logs every accepted record to CSV with a local UTC receipt timestamp.
+- With a write key configured, the bridge posts the next eligible record to ThingSpeak after waiting at least 16 seconds from the previous attempt's completion, including failures. With regular serial reports and a fast upload, this is about one write every 17.5 seconds. That is roughly 1.8 million writes per 365 days for one continuously running bridge. The ThingSpeak free tier permits one write per channel every 15 seconds and 3 million messages per year. [MathWorks API limits](https://www.mathworks.com/help/thingspeak/channel-control.html) · [ThingSpeak licensing FAQ](https://thingspeak.mathworks.com/files/LicenseSpecsAndFAQ.pdf)
+- Flask shares a 3-second cache for the newest 100 ThingSpeak entries across viewers of the hosted worker. Failed reads are cached for 10 seconds. ThingSpeak caches responses over 100 entries for five minutes, so Flask caches the 800-entry archive separately for five minutes and uses it only to fill rows older than the recent feed. Overview still returns up to 160 readings, and Data History and cloud CSV export return up to 800. [MathWorks API caching](https://www.mathworks.com/help/thingspeak/channel-control.html)
+- A visible hosted Overview or Test page polls `/api/live?recent=1` two seconds after the preceding request completes. History uses `/api/live` every five seconds after completion, and local CSV polling also uses five seconds. Hidden tabs pause polling. Hosted ThingSpeak status comes from the live response.
+- Each cloud row uses ThingSpeak's `created_at` as `timestamp_utc`. The displayed sample time stays attached to that row. Flask calculates sample age from UTC, and the browser advances that age with elapsed time. Cloud data is stale at 30 seconds, and local data at 20 seconds. The dashboard labels retained readings as stale immediately when an update fails.
+
+In steady state, one visible Overview viewer typically triggers an upstream read every four seconds. The worker can make at most about 20 recent reads per minute across viewers, plus up to one archive read every five minutes when archive reads succeed. With regular 17.5-second writes and negligible request times, a sustained sensor change reaches the Overview in about 11 seconds on average and up to about 22 seconds for a single viewer. Network time, retries and a cold Render worker can add delay. These are timing estimates for steady operation.
 
 ## Alert logic
 

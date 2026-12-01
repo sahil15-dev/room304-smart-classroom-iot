@@ -28,7 +28,7 @@ Close Serial Monitor; then run:
 python -m bridge.runner
 ```
 
-The bridge parses `DATA` lines, writes timestamped records to `data/logs/room304 readings.csv`, and—if configured—uploads to ThingSpeak approximately every 20 seconds. The terminal reports individual readings and upload success/failures. The bridge must stay running to upload new measurements.
+The bridge parses `DATA` lines and writes timestamped records to `data/logs/room304 readings.csv`. With ThingSpeak configured, the bridge waits at least 16 seconds after each upload attempt completes and sends the next valid report. With regular reports and a fast upload, this happens about every 17.5 seconds. The terminal reports individual readings and upload success or failure. Keep the bridge running to upload new measurements.
 
 ## Local dashboard
 

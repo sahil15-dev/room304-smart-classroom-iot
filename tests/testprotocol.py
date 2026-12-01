@@ -59,14 +59,29 @@ class ProtocolTests(unittest.TestCase):
             monitor.handle(sample, now=0)
             send.assert_not_called()
 
-    def test_thingspeak_20s_upload_interval(self):
+    def test_thingspeak_interval_is_clamped_to_16_seconds(self):
         reading = parse_serial_line('DATA,21.3,25.0,4,8,1,1,1,0')
         with tempfile.TemporaryDirectory() as tmp, patch('bridge.runner.post_thingspeak') as send:
-            monitor = Monitor(Path(tmp) / 'readings.csv', write_key='fakekey')
+            monitor = Monitor(Path(tmp) / 'readings.csv', write_key='fakekey', cloud_interval_s=1)
             monitor.handle(reading, now=0)
-            monitor.handle(reading, now=5)
-            monitor.handle(reading, now=20)
+            monitor.handle(reading, now=15.999)
+            send.assert_called_once_with(reading, 'fakekey')
+            monitor.handle(reading, now=16)
             self.assertEqual(send.call_count, 2)
+
+    def test_upload_spacing_is_measured_after_a_slow_failed_attempt(self):
+        reading = parse_serial_line('DATA,21.3,25.0,4,8,1,1,1,0')
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch('bridge.runner.time.monotonic', side_effect=[0, 6, 17.5, 20, 22.5, 23]), \
+             patch('bridge.runner.post_thingspeak', side_effect=[TimeoutError('test-key'), None]) as send, \
+             patch('bridge.runner.sys.stderr') as error_stream:
+            log = Path(tmp) / 'readings.csv'
+            monitor = Monitor(log, write_key='test-key')
+            for _ in range(4):
+                monitor.handle(reading)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(len(log.read_text().splitlines()), 5)
+            self.assertNotIn('test-key', str(error_stream.write.call_args_list))
 
     def test_offline_log(self):
         r = parse_serial_line('DATA,24,50,900,3,0,1,2,0')
