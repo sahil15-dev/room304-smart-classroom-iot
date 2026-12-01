@@ -30,9 +30,15 @@ LOG_PATH = ROOT / 'data' / 'logs' / 'room304 readings.csv'
 FIELDS = ('temperature_c', 'humidity_percent', 'light', 'sound_span',
           'door_open', 'expected_empty', 'alert_code', 'pir_motion')
 FIELDNAMES = ('timestamp_utc',) + FIELDS
-_cloud_cache: dict = {'fetched': 0.0, 'data': None, 'channel': None}
-_cloud_recent_cache: dict = {'fetched': 0.0, 'data': None, 'channel': None}
+CLOUD_RECENT_RESULTS = 100  # Larger ThingSpeak responses are cached upstream for five minutes.
+RECENT_HISTORY_LIMIT = 160
+FULL_HISTORY_LIMIT = 800
+CLOUD_FRESHNESS_SECONDS = 30
+LOCAL_FRESHNESS_SECONDS = 20
+_cloud_cache: dict = {'fetched': 0.0, 'data': None, 'credentials': None}
+_cloud_recent_cache: dict = {'fetched': 0.0, 'data': None, 'credentials': None}
 _cloud_lock = threading.Lock()
+_cloud_recent_lock = threading.Lock()
 
 
 def data_source() -> str:
@@ -147,26 +153,38 @@ def build_events(history: list[dict], limit: int = 8) -> list[dict]:
     return events[-limit:][::-1]
 
 
-def cloud_feed(force: bool = False, recent: bool = False) -> dict:
+def cloud_feed(recent: bool = False) -> dict:
     """Read ONLY: server-side ThingSpeak Read API key never reaches the browser."""
     channel_id = os.getenv('THINGSPEAK_CHANNEL_ID', '').strip()
     read_key = os.getenv('THINGSPEAK_READ_KEY', '').strip()
     if not channel_id:
-        return {'configured': False, 'feeds': [], 'message': 'Configure THINGSPEAK_CHANNEL_ID on the server.'}
+        return {'configured': False, 'available': False, 'feeds': [],
+                'message': 'Configure THINGSPEAK_CHANNEL_ID on the server.'}
     if not channel_id.isdecimal():
-        return {'configured': False, 'feeds': [], 'message': 'Channel ID must be numeric.'}
-    # A small, fast feed serves the overview; the full feed is requested only
-    # for Data History and CSV download. Never cache secret keys in responses.
+        return {'configured': False, 'available': False, 'feeds': [],
+                'message': 'Channel ID must be numeric.'}
+    credentials = (channel_id, read_key)
     cache = _cloud_recent_cache if recent else _cloud_cache
-    ttl_seconds = 10 if recent else 25
-    with _cloud_lock:
-        if (not force and cache['data'] is not None
-                and cache['channel'] == channel_id
-                and time.monotonic() - cache['fetched'] < ttl_seconds):
-            return cache['data']
+    lock = _cloud_recent_lock if recent else _cloud_lock
+    ttl_seconds = 3 if recent else 300
+    results = CLOUD_RECENT_RESULTS if recent else FULL_HISTORY_LIMIT
+    # Render runs one threaded worker. Hold the per-feed lock across cache fills
+    # so viewers share a refresh and archived reads cannot lock the recent feed.
+    with lock:
+        cached = cache['data']
+        if cached is not None and cache['credentials'] == credentials:
+            retry_after = ttl_seconds if cached['available'] else 10
+            if time.monotonic() - cache['fetched'] < retry_after:
+                return cached
+        result = fetch_cloud_feed(channel_id, read_key, results)
+        cache.update(fetched=time.monotonic(), data=result, credentials=credentials)
+        return result
+
+
+def fetch_cloud_feed(channel_id: str, read_key: str, results: int) -> dict:
     try:
         import requests
-        params = {'results': 160 if recent else 800}  # Short overview; full history on demand.
+        params = {'results': results}
         if read_key:
             params['api_key'] = read_key
         response = requests.get(f'https://api.thingspeak.com/channels/{channel_id}/feeds.json',
@@ -179,15 +197,32 @@ def cloud_feed(force: bool = False, recent: bool = False) -> dict:
             for i, name in enumerate(FIELDS, start=1):
                 row[name] = entry.get(f'field{i}')
             feeds.append(parse_row(row))
-        result = {'configured': True, 'feeds': feeds, 'message': 'Cloud history connected',
-                  'channel_name': payload.get('channel', {}).get('name', 'ThingSpeak')}
+        return {'configured': True, 'available': True, 'feeds': feeds,
+                'message': 'Cloud history connected' if feeds else 'No cloud readings yet',
+                'channel_name': payload.get('channel', {}).get('name', 'ThingSpeak')}
     except Exception:
         # Do not expose URLs or exceptions that might contain API keys.
-        result = {'configured': True, 'feeds': [],
-                  'message': 'Cloud feed unavailable. Verify the Channel ID, private Read key and internet.'}
-    with _cloud_lock:
-        cache.update(fetched=time.monotonic(), data=result, channel=channel_id)
-    return result
+        return {'configured': True, 'available': False, 'feeds': [],
+                'message': 'Cloud feed unavailable. Verify the Channel ID, private Read key and internet.'}
+
+
+def cloud_history(recent_feed: dict, limit: int) -> list[dict]:
+    recent_rows = recent_feed['feeds']
+    if len(recent_rows) < CLOUD_RECENT_RESULTS:
+        return recent_rows
+    # ThingSpeak returns rows in ascending UTC order. Take only the older
+    # portion of the archive, leaving the uncached feed authoritative.
+    cutoff = recent_rows[0]['timestamp_utc']
+    older_rows = [row for row in cloud_feed()['feeds'] if row['timestamp_utc'] < cutoff]
+    return (older_rows + recent_rows)[-limit:]
+
+
+def cloud_status(feed: dict, age: float | None) -> dict:
+    rows = feed['feeds']
+    return {'configured': feed['configured'], 'available': feed['available'],
+            'channel_name': feed.get('channel_name'), 'message': feed['message'],
+            'count': len(rows), 'latest_timestamp_utc': rows[-1]['timestamp_utc'] if rows else None,
+            'age_seconds': age, 'freshness_window_seconds': CLOUD_FRESHNESS_SECONDS}
 
 
 @app.get('/')
@@ -212,28 +247,33 @@ def current_user():
 @app.get('/api/live')
 def live():
     source = data_source()
-    recent = request.args.get('recent') == '1'
+    limit = RECENT_HISTORY_LIMIT if request.args.get('recent') == '1' else FULL_HISTORY_LIMIT
+    cloud = None
     if source == 'cloud':
-        cloud = cloud_feed(recent=True) if recent else cloud_feed()
-        history = cloud['feeds']
+        cloud = cloud_feed(recent=True)
+        history = cloud_history(cloud, limit)
         message = cloud['message']
+        window = CLOUD_FRESHNESS_SECONDS
     else:
-        history = recent_readings(limit=160 if recent else 800)
+        history = recent_readings(limit=limit)
         message = 'Local CSV from the USB Python bridge'
+        window = LOCAL_FRESHNESS_SECONDS
     latest = history[-1] if history else None
     age = age_seconds(latest) if latest else None
-    # ThingSpeak updates ~20s, plus API cache. Allow normal cloud delays.
-    window = 90 if source == 'cloud' else 20
+    available = cloud is None or cloud['available']
     return jsonify({'source': source, 'latest': latest, 'history': history,
-                    'age_seconds': round(age,1) if age is not None else None,
-                    'connected': age is not None and age < window,
+                    'age_seconds': age, 'freshness_window_seconds': window,
+                    'connected': available and age is not None and age < window,
+                    'cloud': cloud_status(cloud, age) if cloud is not None else None,
                     'row_count': len(history), 'events': build_events(history),
                     'message': message})
 
 
 @app.get('/api/cloud')
 def cloud():
-    return jsonify(cloud_feed(force=request.args.get('refresh') == '1', recent=True))
+    feed = cloud_feed(recent=True)
+    age = age_seconds(feed['feeds'][-1]) if feed['feeds'] else None
+    return jsonify({**feed, **cloud_status(feed, age)})
 
 
 def csv_bytes(readings: list[dict]) -> bytes:
@@ -247,7 +287,7 @@ def csv_bytes(readings: list[dict]) -> bytes:
 @app.get('/api/export.csv')
 def export_csv():
     if data_source() == 'cloud':
-        rows = cloud_feed()['feeds']
+        rows = cloud_history(cloud_feed(recent=True), FULL_HISTORY_LIMIT)
         if not rows:
             abort(404, description='Cloud readings not available')
         return send_file(io.BytesIO(csv_bytes(rows)), as_attachment=True,

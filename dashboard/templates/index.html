@@ -351,8 +351,8 @@ html,body{overflow-x:hidden;overflow-y:auto}
   <header class="topbar">
     <div class="crumb"><span class="muted">Room 304</span><span class="sep">/</span><b id="crumb">Overview</b></div>
     <div class="top-right">
-      <div class="lastsample"><span class="muted">Last sample</span><b id="lastTime">–</b><span class="muted" id="lastAge"></span></div>
-      <span class="pill" id="livePill" data-tone="warn"><i class="dot"></i><span id="liveText">Connecting</span></span>
+      <div class="lastsample"><span class="muted">Last sample</span><b><time id="lastTime">–</time></b><span class="muted" id="lastAge"></span></div>
+      <span class="pill" id="livePill" data-tone="warn" role="status"><i class="dot"></i><span id="liveText">Connecting</span></span>
       <button class="icon-btn" data-act="theme" id="themeBtn" aria-label="Switch between dark and light theme"></button>
       <div class="account-wrap" id="accountWrap">
         <button class="account-btn" type="button" id="userMenuButton" aria-haspopup="true" aria-expanded="false" aria-controls="userMenu" aria-label="Open user menu">
@@ -480,7 +480,7 @@ html,body{overflow-x:hidden;overflow-y:auto}
         <p class="test-foot">PIR status is an observed digital signal, not a reliable count of people. Verify it with a walk-by test after the warm-up period.</p>
       </div>
       <div class="stack">
-        <div class="card"><div class="card-head"><h2>Live readings</h2><span class="chip plain">Updates every 3 seconds</span></div><div class="live4" id="live4"></div></div>
+        <div class="card"><div class="card-head"><h2>Live readings</h2><span class="chip plain" id="testRefresh">Checking feed</span></div><div class="live4" id="live4"></div></div>
         <div class="card"><div class="card-head"><h2>Live diagnostics</h2><span class="chip plain">Read-only</span></div><div id="diag"></div>
           <div class="callout">These are raw sensor values. Light is in ADC units (not lux), sound is a span (not dB), and expected-empty mode is not physical occupancy detection.</div>
         </div>
@@ -536,7 +536,7 @@ html,body{overflow-x:hidden;overflow-y:auto}
     ===================================================================== */
  const CONFIG = {
    liveUrl: '/api/live?recent=1', fullUrl: '/api/live', cloudUrl: '/api/cloud', exportUrl: '/api/export.csv',
-   pollMs: 5000, staleAfterSec: 90, maxKeep: 800,
+   cloudPollMs: 2000, standardPollMs: 5000, cloudStatusMs: 60000, maxKeep: 800,
    targets: { temp: [18, 28], hum: [30, 70] },
    lightVisualRange: { darkAdc: 790, brightAdc: 110 },
    alertLabels: { 0: 'Normal conditions', 1: 'Comfort warning', 2: 'Lighting warning', 3: 'DHT sensor fault' }
@@ -547,6 +547,7 @@ const $  = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const fmtTime = d => d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
 const fmt = (v, d = 0) => (v == null || isNaN(v)) ? '–' : Number(v).toFixed(d);
 const fmtAge = s => s < 2 ? 'just now' : s < 60 ? Math.round(s) + 's ago' : s < 3600 ? Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's ago' : Math.floor(s / 3600) + 'h ago';
 const store = {
@@ -581,9 +582,9 @@ const ico = (n, sz = 18) => `<svg class="ico" width="${sz}" height="${sz}" viewB
 /* ---------- state ---------- */
 const T = CONFIG.targets;
 const S = {
-   samples: [], mode: 'connecting', fetchErr: false,
+   samples: [], fetchErr: false, reading: { age: null },
    view: 'overview', metric: 'temp', win: 120, histRows: 20,
-   cloud: { state: 'idle' }, source: 'local'
+   cloud: { state: 'idle' }, source: null
 };
 const checks = store.get('sentinel.checks', {});
 // Display-only intensity based on observed ADC endpoints (lower ADC = brighter).
@@ -605,8 +606,7 @@ const METRICS = {
 };
 
  /* =====================================================================
-    DATA: live readings are served by the existing Flask backend from the
-    real Python bridge CSV. NO simulated sensor values in production.
+    DATA: Flask serves recorded readings from the local bridge or ThingSpeak.
     ===================================================================== */
  function parseTs(s) {
    if (!s) return null;
@@ -623,12 +623,28 @@ const METRICS = {
      alert: asNumber(d.alert_code), pir: asNumber(d.pir_motion)
    };
  }
- async function loadCSV() {
-   // Overview and Test use recent samples. Fetch the full 800 only on History.
-   const url = S.view === 'history' ? CONFIG.fullUrl : CONFIG.liveUrl;
+ function freshness(payload) {
+   return {age: payload.age_seconds, window: payload.freshness_window_seconds, receivedAt: performance.now()};
+ }
+ function sampleAge(reading) {
+   return reading.age == null ? null : reading.age + (performance.now() - reading.receivedAt) / 1000;
+ }
+ function updateCloud(payload) {
+   const state = !payload.configured ? 'unconfigured' : !payload.available || !payload.count ? 'error' : 'ok';
+   S.cloud = { state, message: payload.message, channel: payload.channel_name,
+     count: payload.count, last: parseTs(payload.latest_timestamp_utc), ...freshness(payload) };
+ }
+ async function loadReadings(full) {
+   const url = full ? CONFIG.fullUrl : CONFIG.liveUrl;
    const response = await fetch(url, { cache: 'no-store' });
    if (!response.ok) throw new Error('Live API HTTP ' + response.status);
    const payload = await response.json();
+   S.source = payload.source;
+   if (payload.cloud) {
+     updateCloud(payload.cloud);
+     if (!payload.cloud.available) throw new Error('Cloud feed unavailable');
+   }
+   S.reading = freshness(payload);
    const samples = (payload.history || []).map(normaliseSample).filter(x => x.t).slice(-CONFIG.maxKeep);
    const oldLast = last();
    const newLast = samples[samples.length - 1];
@@ -637,47 +653,53 @@ const METRICS = {
      (samples[0]?.t?.getTime() ?? 0) !== (S.samples[0]?.t?.getTime() ?? 0) ||
      (newLast?.alert ?? null) !== (oldLast?.alert ?? null);
    S.samples = changed ? samples : S.samples;
-   S.source = payload.source || 'local';
-   S.mode = 'live'; S.fetchErr = false;
+   S.fetchErr = false;
    return changed;
  }
  async function fetchCloud() {
    try {
      const response = await fetch(CONFIG.cloudUrl, { cache: 'no-store' });
      if (!response.ok) throw new Error('ThingSpeak API HTTP ' + response.status);
-     const payload = await response.json();
-     if (!payload.configured) {
-       S.cloud = {state: 'unconfigured',message: payload.message || 'Not configured'};
-     } else if (payload.feeds && payload.feeds.length) {
-       const lastFeed = payload.feeds[payload.feeds.length - 1];
-       const newest = parseTs(lastFeed.timestamp_utc);
-       S.cloud = {
-         state: newest && (Date.now() - newest.getTime()) < 150000 ? 'ok' : 'stale', channel: payload.channel_name || 'Room 304 Smart Classroom',
-         count: payload.feeds.length, last: newest
-       };
-     } else {
-       S.cloud = {state:'error', message:payload.message || 'No cloud readings yet'};
-     }
+     updateCloud(await response.json());
    } catch (e) {
      S.cloud = {state:'error',message:'ThingSpeak is unreachable. Check the dashboard server.'};
    }
-   renderCloud(); renderChrome();
  }
- let pollInFlight = false;
- async function poll() {
-   if (pollInFlight) return; // Don't queue requests when Render is waking up.
-   pollInFlight = true;
+ const historyView = () => S.view === 'history';
+ const pollInterval = () => S.source === 'cloud' && !historyView() ? CONFIG.cloudPollMs : CONFIG.standardPollMs;
+ const pollLabel = () => `Checks every ${pollInterval() / 1000} seconds`;
+ let pollInFlight, pollTimer, nextCloudCheck = 0, cloudCheckRequested = false;
+ async function refreshReadings(full) {
    const wasUnavailable = S.fetchErr;
    try {
-     const changed = await loadCSV();
+     const changed = await loadReadings(full);
      if (changed || wasUnavailable) render();
      else renderChrome(); // Only the age indicator changes between uploads.
    } catch (e) {
      S.fetchErr = true;
      if (!wasUnavailable) render(); else renderChrome();
-   } finally {
-     pollInFlight = false;
    }
+   const checkCloud = cloudCheckRequested || performance.now() >= nextCloudCheck;
+   cloudCheckRequested = false;
+   if (S.source === 'local' && checkCloud && !document.hidden) {
+     await fetchCloud();
+     nextCloudCheck = performance.now() + CONFIG.cloudStatusMs;
+     renderChrome();
+   }
+ }
+ function poll({checkCloud = false} = {}) {
+   cloudCheckRequested ||= checkCloud;
+   if (document.hidden || pollInFlight) return pollInFlight;
+   clearTimeout(pollTimer);
+   const full = historyView();
+   pollInFlight = refreshReadings(full).finally(() => {
+     pollInFlight = null;
+     if (!document.hidden) {
+       const pending = full !== historyView() || cloudCheckRequested;
+       pollTimer = setTimeout(poll, pending ? 0 : pollInterval());
+     }
+   });
+   return pollInFlight;
  }
 
 /* =====================================================================
@@ -685,14 +707,20 @@ const METRICS = {
    ===================================================================== */
  function liveState() {
    const L = last();
-   if (S.fetchErr) return { tone: 'bad', text: 'Data feed unavailable' };
-   if (!L) return { tone: 'warn', text: 'Waiting for Arduino' };
-   const age = (Date.now() - L.t.getTime()) / 1000;
-   // ThingSpeak receives data every ~20s; cloud reads/caching add delay.
-   const recentWindow = S.source === 'cloud' ? CONFIG.staleAfterSec : 20;
-   if (age <= recentWindow) return { tone: 'ok', text: S.source === 'cloud' ? 'Recent cloud data' : 'Live, recent data' };
-   if (age <= 300) return { tone: 'warn', text: 'Delayed sensor data' };
-   return { tone: 'bad', text: 'No recent sensor data' };
+   if (S.fetchErr) return { tone: 'bad', text: L ? 'Stale · feed unavailable' : 'Data feed unavailable' };
+   if (!L) return { tone: 'warn', text: S.source ? 'Waiting for Arduino' : 'Connecting' };
+   const age = sampleAge(S.reading);
+   if (age == null) return { tone: 'warn', text: 'Stale · invalid timestamp' };
+   if (age < S.reading.window) return { tone: 'ok', text: S.source === 'cloud' ? 'Recent cloud data' : 'Live, recent data' };
+   if (age <= 300) return { tone: 'warn', text: 'Stale sensor data' };
+   return { tone: 'bad', text: 'Stale · no recent data' };
+ }
+
+ function cloudState() {
+   if (S.cloud.state !== 'ok') return S.cloud.state;
+   if (S.source === 'cloud' && S.fetchErr) return 'error';
+   const age = sampleAge(S.cloud);
+   return age != null && age < S.cloud.window ? 'ok' : 'stale';
  }
 
 function alertInfo(code) {
@@ -735,12 +763,16 @@ const rangeOf = k => { const v = S.samples.map(d => d[k]).filter(x => x != null)
  let lastPipelineMarkup = '';
  function renderChrome() {
    const L = last(), live = liveState();
-   const pill = $('#livePill'); pill.dataset.tone = live.tone; $('#liveText').textContent = live.text;
-   if (L) { $('#lastTime').textContent = fmtTime(L.t); $('#lastAge').textContent = fmtAge(Math.max(0,(Date.now()-L.t)/1000)); }
-   else { $('#lastTime').textContent = '–'; $('#lastAge').textContent = ''; }
+   const pill = $('#livePill'); pill.dataset.tone = live.tone; setText($('#liveText'), live.text);
+   const time = $('#lastTime'), age = sampleAge(S.reading);
+   setText(time, L ? fmtTime(L.t) : '–');
+   if (L) { time.dateTime = L.t.toISOString(); time.title = L.t.toLocaleString(); }
+   else { time.removeAttribute('datetime'); time.removeAttribute('title'); }
+   setText($('#lastAge'), L && age != null ? fmtAge(age) : '');
    $('#demoBar').hidden = true;
-   const cloudTone = {ok:'ok',stale:'warn',unconfigured:'warn',error:'bad',idle:'info'}[S.cloud.state] || 'warn';
-   const cloudSub = {ok:'Recent cloud history',stale:'Cloud readings delayed',unconfigured:'Not configured',error:'Unavailable',idle:'Checking'}[S.cloud.state] || 'Checking';
+   const state = cloudState();
+   const cloudTone = {ok:'ok',stale:'warn',unconfigured:'warn',error:'bad',idle:'info'}[state];
+   const cloudSub = {ok:'Recent cloud history',stale:'Stale cloud readings',unconfigured:'Not configured',error:'Unavailable',idle:'Checking'}[state];
    const steps = [
      { name:'Arduino UNO',sub: L ? 'Reported sensor readings' : 'Waiting for sensors',tone:live.tone },
      { name:'Python bridge',sub: S.fetchErr ? 'Dashboard API unreachable' : L ? (S.source === 'cloud' ? 'Last uploaded reading' : 'Local CSV logging') : 'No samples yet',tone:live.tone },
@@ -752,7 +784,13 @@ const rangeOf = k => { const v = S.samples.map(d => d[k]).filter(x => x != null)
     $('#pipeline').innerHTML = pipelineHtml;
     lastPipelineMarkup = pipelineHtml;
   }
-   $('#footTime').textContent = 'Refreshed ' + fmtTime(new Date());
+   setText($('#footTime'), L ? 'Last sample ' + fmtTime(L.t) : '');
+   if (L && S.view === 'overview') renderHeroStatus(alertInfo(L.alert), live);
+   if (S.view === 'test') {
+     setText($('#testRefresh'), S.source ? pollLabel() : 'Checking feed');
+     renderDiagnostics(live, age);
+   }
+   renderCloud(state);
  }
 
 /* =====================================================================
@@ -806,12 +844,21 @@ function renderKPIs() {
   ].join('');
 }
 
+function renderHeroStatus(alert, live) {
+  const current = live.tone === 'ok';
+  const tone = current ? alert.tone : live.tone;
+  const hero = $('#hero');
+  if (hero.dataset.tone !== tone || !$('#heroIco').firstChild) {
+    hero.dataset.tone = tone;
+    $('#heroIco').innerHTML = ico(tone === 'ok' ? 'check' : 'alert', 24);
+  }
+  setText($('#heroState'), current ? alert.label : live.text);
+  setText($('#heroDetail'), current ? alert.detail : `Last recorded status: ${alert.label}.`);
+}
+
 function renderHero() {
   const L = last(); if (!L) return;
   const a = alertInfo(L.alert);
-  const hero = $('#hero'); hero.dataset.tone = a.tone;
-  $('#heroIco').innerHTML = ico(a.tone === 'ok' ? 'check' : 'alert', 24);
-  $('#heroState').textContent = a.label; $('#heroDetail').textContent = a.detail;
   const open = L.door === 1, occ = !L.empty;
   $('#heroLegend').innerHTML = [
     `<span class="chip plain"><i style="--c:var(--info)"></i>Door reported ${L.door == null ? 'unknown' : open ? 'open' : 'closed'}</span>`,
@@ -869,22 +916,31 @@ function renderEvents() {
     : `<div class="empty">No state changes in the recent samples. Press the classroom mode button or open the door to create an event.</div>`;
 }
 
-function renderCloud() {
+function buildCloudCard() {
+  $('#cloudCard').innerHTML = `<div class="card-head"><h2>ThingSpeak cloud</h2><span id="cloudStatus" class="chip"></span></div><div id="cloudBody"></div>
+    <div class="btn-row"><button class="btn" data-act="refreshCloud"><span>${ico('refresh', 16)}</span>Refresh cloud</button>
+    <button class="btn" data-act="goto" data-view="history"><span>${ico('table', 16)}</span>View history</button></div>`;
+}
+
+let lastCloudBody = '';
+function renderCloud(state) {
   const c = S.cloud;
-  const map = { ok: ['ok', 'Connected'], stale: ['warn', 'Delayed cloud'], unconfigured: ['warn', 'Not configured'], error: ['bad', 'Unavailable'], idle: ['info', 'Checking'] };
-  const [tone, txt] = map[c.state];
+  const map = { ok: ['ok', 'Connected'], stale: ['warn', 'Stale cloud data'], unconfigured: ['warn', 'Not configured'], error: ['bad', 'Unavailable'], idle: ['info', 'Checking'] };
+  const [tone, txt] = map[state];
   const safe = v => String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-   const body = c.state === 'unconfigured'
+   const body = state === 'unconfigured'
     ? `<div class="empty" style="padding:22px 4px">Set THINGSPEAK_CHANNEL_ID and THINGSPEAK_READ_KEY in your private .env file to show cloud uploads here.</div>`
-    : c.state === 'error'
+    : state === 'error'
     ? `<div class="empty" style="padding:22px 4px">${safe(c.message || 'ThingSpeak could not be reached. Check your Channel ID, Read API Key and internet connection.')}</div>`
     : `<p class="card-note">Cloud channel: ${safe(c.channel || '–')}</p>
        <div class="stats2"><div class="stat"><span>Recent cloud points</span><b>${c.count ?? '–'}</b></div>
        <div class="stat"><span>Last uploaded sample</span><b>${c.last ? fmtTime(c.last) : '–'}</b></div></div>
        <p class="card-note" style="font-size:12.5px">ThingSpeak stores cloud history. Recent local readings remain available even if the internet is offline.</p>`;
-  $('#cloudCard').innerHTML = `<div class="card-head"><h2>ThingSpeak cloud</h2><span class="chip" data-tone="${tone}">${txt}</span></div>${body}
-    <div class="btn-row"><button class="btn" data-act="refreshCloud"><span>${ico('refresh', 16)}</span>Refresh cloud</button>
-    <button class="btn" data-act="goto" data-view="history"><span>${ico('table', 16)}</span>View history</button></div>`;
+  const chip = $('#cloudStatus'); chip.dataset.tone = tone; setText(chip, txt);
+  if (body !== lastCloudBody) {
+    $('#cloudBody').innerHTML = body;
+    lastCloudBody = body;
+  }
 }
 
 /* ---------- trend chart ---------- */
@@ -951,7 +1007,7 @@ function drawChart() {
   $('#trendStats').innerHTML = [['Latest', series[n - 1]], ['Lowest', Math.min(...series)], ['Average', avg], ['Highest', Math.max(...series)]]
     .map(([l, v]) => `<div class="tstat"><span>${l}</span><b>${v.toFixed(d1)} <small class="muted" style="font:600 12px var(--body)">${m.unit}</small></b></div>`).join('');
   $('#trendFoot').textContent = `${m.label}, ${n} ${S.source === 'cloud' ? 'cloud' : 'local'} samples, ${m.unit}`;
-  $('#trendRefresh').textContent = `Checks every ${CONFIG.pollMs / 1000} seconds`;
+  $('#trendRefresh').textContent = pollLabel();
 }
 
 function renderOverview() { renderHero(); renderKPIs(); drawChart(); renderDevices(); renderEvents(); }
@@ -1007,19 +1063,27 @@ function renderTest() {
      const tile = (lab, key, color, d) => `<div class="tile" style="--c:${color}"><span>${lab}</span><b>${fmt(L[key], d)}</b>${sparkline(S.samples.slice(-30).map(s => s[key]), color, 70, 28)}</div>`;
     $('#live4').innerHTML = tile('Temperature °C', 'temp', 'var(--c-temp)', 1) + tile('Humidity %', 'hum', 'var(--c-hum)', 0) + tile('Light', 'light', 'var(--c-light)', 0) + tile('Sound span', 'sound', 'var(--c-sound)', 0);
   }
-  const live = liveState(), age = L ? (Date.now() - L.t) / 1000 : null;
-  const cs = S.cloud.state, ct = { ok: ['ok', 'History available'], stale:['warn','Cloud history delayed'], unconfigured: ['warn', 'Not configured'], error: ['bad', 'Unreachable'], idle: ['info', 'Checking'] }[cs];
+  updateEvidence();
+}
+
+let lastDiagnostics = '';
+function renderDiagnostics(live, age) {
+  const L = last();
+  const ct = { ok: ['ok', 'History available'], stale:['warn','Stale cloud data'], unconfigured: ['warn', 'Not configured'], error: ['bad', 'Unreachable'], idle: ['info', 'Checking'] }[cloudState()];
   const rows = [
     ['Arduino data feed', live.tone, live.text],
-    ['Age of latest reading', age == null ? 'warn' : age <= CONFIG.staleAfterSec ? 'ok' : 'warn', age == null ? '–' : Math.round(age) + ' seconds'],
+    ['Age of latest reading', live.tone, age == null ? '–' : Math.round(age) + ' seconds'],
     ['Samples loaded', 'info', String(S.samples.length)],
     ['Light direction', 'info', 'Lower value = brighter'],
-    ['PIR motion, D7', L.pir === 1 ? 'info' : 'ok', L.pir == null ? 'No reading' : L.pir ? 'Motion detected' : 'No motion reported'],
+    ['PIR motion, D7', L?.pir === 1 ? 'info' : 'ok', L?.pir == null ? 'No reading' : L.pir ? 'Motion detected' : 'No motion reported'],
     ['Door switch verification', checks.door ? 'ok' : 'warn', checks.door ? 'Verified' : 'Test with a magnet'],
     ['ThingSpeak', ct[0], ct[1]]
   ];
-  $('#diag').innerHTML = rows.map(r => `<div class="diag"><span class="muted">${r[0]}</span><b data-tone="${r[1]}"><i></i>${r[2]}</b></div>`).join('');
-  updateEvidence();
+  const markup = rows.map(r => `<div class="diag"><span class="muted">${r[0]}</span><b data-tone="${r[1]}"><i></i>${r[2]}</b></div>`).join('');
+  if (markup !== lastDiagnostics) {
+    $('#diag').innerHTML = markup;
+    lastDiagnostics = markup;
+  }
 }
 
 function valuesText() {
@@ -1078,14 +1142,13 @@ function renderHistory() {
 const VIEWS = { overview: 'Overview', test: 'Test & calibrate', history: 'Data history' };
 function go(v) {
   if (!VIEWS[v]) v = 'overview';
+  const wasHistory = historyView();
   S.view = v;
   $$('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   $$('.nav button').forEach(b => b.setAttribute('aria-current', b.dataset.view === v ? 'page' : 'false'));
   $('#crumb').textContent = VIEWS[v];   window.scrollTo({top:0,behavior:'instant'});
   render();
-  // The history view requests the full feed once, instead of bringing 800
-  // records into every overview poll. Another poll refreshes it while open.
-  if (v === 'history') void poll();
+  if (wasHistory !== historyView()) void poll();
 }
 function render() {
    renderChrome();
@@ -1165,8 +1228,8 @@ document.addEventListener('click', async e => {
   switch (b.dataset.act) {
     case 'goto': location.hash = b.dataset.view; break;
     case 'theme': setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); break;
-    case 'refresh': await poll(); toast('Data refreshed'); break;
-    case 'refreshCloud': await fetchCloud(); toast('Cloud status updated'); break;
+    case 'refresh': await poll(); toast(S.fetchErr ? 'Data feed unavailable' : 'Data refreshed'); break;
+    case 'refreshCloud': await poll({checkCloud: true}); toast(cloudState() === 'error' ? 'Cloud feed unavailable' : 'Cloud status updated'); break;
     case 'csv': window.location.href = CONFIG.exportUrl; toast('Downloading complete local CSV'); break;
     case 'export': download(`room304-test-report-${stamp()}.txt`, buildReport()); toast('Test report exported'); break;
     case 'copyvals': await copyText(valuesText()); toast('Current values copied'); break;
@@ -1181,21 +1244,23 @@ $('#winSel').addEventListener('change', e => { S.win = +e.target.value; drawChar
 $('#rowSel').addEventListener('change', e => { S.histRows = +e.target.value; renderHistory(); });
 $('#notes').addEventListener('input', e => store.set('sentinel.notes', e.target.value));
 window.addEventListener('hashchange', () => go(location.hash.slice(1)));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(pollTimer);
+  else { renderChrome(); void poll(); }
+});
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeUserMenu(); });
 let rz; new ResizeObserver(() => { cancelAnimationFrame(rz); rz = requestAnimationFrame(drawChart); }).observe($('#chart'));
 
 /* ---------- boot ---------- */
-(async function init() {
+(function init() {
   $$('[data-ico]').forEach(el => el.innerHTML = ico(el.dataset.ico, +el.dataset.size || 18));
   setTheme(store.get('sentinel.theme', 'dark'));
-  await loadUserIdentity();
   $('#notes').value = store.get('sentinel.notes', '');
-  buildDesks(); buildChecklist(); renderCloud();   try { await loadCSV(); } catch (e) { S.mode = 'live'; S.fetchErr = true; }
+  buildDesks(); buildChecklist(); buildCloudCard();
   go(location.hash.slice(1));
-  fetchCloud();
-  setInterval(poll, CONFIG.pollMs);
+  void poll();
+  void loadUserIdentity();
   setInterval(renderChrome, 1000);
-  setInterval(fetchCloud, 60000);
 })();
 })();
 </script>

@@ -16,6 +16,7 @@ import time
 from .protocol import Reading, alert_message, parse_serial_line, thingspeak_fields
 
 ROOT = Path(__file__).resolve().parents[1]
+MIN_CLOUD_INTERVAL_S = 16.0
 LOG_HEADERS = ['timestamp_utc', 'temperature_c', 'humidity_percent', 'light',
                'sound_span', 'door_open', 'expected_empty', 'alert_code', 'pir_motion']
 
@@ -61,24 +62,28 @@ def post_thingspeak(reading: Reading, write_key: str) -> None:
 
 class Monitor:
     def __init__(self, log_path: Path, write_key: str = '',
-                 cloud_interval_s: float = 20.0):
+                 cloud_interval_s: float = MIN_CLOUD_INTERVAL_S):
         self.log_path = log_path
         self.write_key = write_key
-        self.cloud_interval_s = max(cloud_interval_s, 20.0)
-        self.last_cloud_attempt = float('-inf')
+        self.cloud_interval_s = max(MIN_CLOUD_INTERVAL_S, cloud_interval_s)
+        self.last_cloud_completion = float('-inf')
 
     def handle(self, reading: Reading, now: float | None = None, offline: bool = False) -> None:
-        now = time.monotonic() if now is None else now
         append_log(reading, self.log_path)
         print('Reading:', reading)
-        if offline:
+        if offline or not self.write_key:
             return
-        if self.write_key and now - self.last_cloud_attempt >= self.cloud_interval_s:
-            self.last_cloud_attempt = now
+        started = time.monotonic() if now is None else now
+        if started - self.last_cloud_completion >= self.cloud_interval_s:
             try:
                 post_thingspeak(reading, self.write_key)
             except Exception as error:
-                print('ThingSpeak failed:', type(error).__name__, str(error)[:140], file=sys.stderr)
+                print('ThingSpeak upload failed. Check the Write API key and connection.',
+                      type(error).__name__, file=sys.stderr)
+            finally:
+                # Leave the full interval after the response, even on failure.
+                # A slow previous request cannot compress the remote write spacing.
+                self.last_cloud_completion = time.monotonic() if now is None else now
 
 
 def simulate() -> None:

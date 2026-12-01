@@ -113,24 +113,26 @@ class DashboardTests(unittest.TestCase):
                                         'THINGSPEAK_READ_KEY': 'private-read-key',
                                         'DASHBOARD_ACCESS_PASSWORD': ''}), \
              patch('requests.get', return_value=fake_reply) as request_mock:
-            dashboard._cloud_cache['data'] = None
+            dashboard._cloud_recent_cache['data'] = None
             client = dashboard.app.test_client()
             payload = client.get('/api/live').get_json()
             self.assertEqual(payload['source'], 'cloud')
             self.assertEqual(payload['latest']['temperature_c'], 22.0)
+            self.assertEqual(payload['latest']['timestamp_utc'], now)
             self.assertTrue(payload['connected'])
             self.assertNotIn('private-read-key', str(payload))
             self.assertEqual(client.get('/api/export.csv').status_code, 200)
             args, kwargs = request_mock.call_args
             self.assertIn('api.thingspeak.com', args[0])
             self.assertEqual(kwargs['params']['api_key'], 'private-read-key')
-            self.assertEqual(kwargs['params']['results'], 800)
+            self.assertEqual(kwargs['params']['results'], 100)
+            request_mock.assert_called_once()
 
     def test_cloud_mode_historical_data_is_not_live(self):
         with patch.dict('os.environ', {'DASHBOARD_DATA_SOURCE': 'cloud',
                                        'DASHBOARD_ACCESS_PASSWORD': ''}), \
              patch.object(dashboard, 'cloud_feed', return_value={
-                 'configured': True, 'feeds': [{
+                 'configured': True, 'available': True, 'feeds': [{
                     'timestamp_utc': '2020-01-01T00:00:00Z',
                     'temperature_c': 22.0, 'humidity_percent': 42.0,
                     'light': 760, 'sound_span': 4, 'door_open': 1,
@@ -158,7 +160,8 @@ class DashboardTests(unittest.TestCase):
                                        'THINGSPEAK_READ_KEY': 'sensitive-secret',
                                        'DASHBOARD_ACCESS_PASSWORD': ''}), \
              patch('requests.get', side_effect=Exception('bad url sensitive-secret')):
-            result = dashboard.cloud_feed(force=True)
+            result = dashboard.app.test_client().get('/api/cloud?refresh=1').get_json()
+            self.assertFalse(result['available'])
             self.assertEqual(result['feeds'], [])
             self.assertNotIn('sensitive-secret', result['message'])
 
