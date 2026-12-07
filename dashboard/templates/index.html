@@ -113,6 +113,16 @@ main{grid-column:2;min-width:0;padding:0 34px 44px;max-width:1380px;width:100%;m
 .demobar code{background:var(--surface3);padding:1px 7px;border-radius:6px;font-size:12px}
 .demobar .grow{flex:1}
 
+/* ---------- clickable door state, with explicit manual override ---------- */
+.door-toggle{cursor:pointer;font:inherit;font-size:12px;line-height:1.5;transition:background .15s,border-color .15s,transform .12s;
+  border-color:color-mix(in srgb,var(--info) 36%,var(--line2))!important}
+.door-toggle:hover{background:color-mix(in srgb,var(--info) 19%,var(--surface2));border-color:var(--info)!important;color:var(--text)}
+.door-toggle:active{transform:scale(.97)}
+.door-toggle[aria-pressed="true"]{background:color-mix(in srgb,var(--info) 17%,var(--surface2));color:var(--text);border-color:var(--info)!important}
+.door-toggle .door-action{font-size:11px;opacity:.7;line-height:1}
+.door-live-reset{border:1px solid var(--line2);background:var(--surface2);font-size:11px;font-weight:700;color:var(--muted);
+  cursor:pointer;padding:6px 10px;border-radius:999px}
+.door-live-reset:hover{color:var(--text);border-color:var(--accent)}
 /* ---------- shared pieces ---------- */
 .card{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:22px}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;flex-wrap:wrap}
@@ -412,6 +422,7 @@ html,body{overflow-x:hidden;overflow-y:auto}
           <line id="planDoor" x1="20" y1="276" x2="20" y2="230" style="stroke:var(--info)" stroke-width="4" stroke-linecap="round" transform="rotate(0 20 276)"/>
           <circle cx="20" cy="276" r="3.5" style="fill:var(--text)"/>
           <text x="34" y="298" class="pl-label">Door reed, D3</text>
+          <text id="planManualFlag" x="34" y="316" class="pl-label" fill="#f5b942" hidden>DASHBOARD</text>
           <!-- mode button -->
           <rect x="12" y="138" width="16" height="24" rx="5" style="fill:var(--c-hum)"/>
           <text x="36" y="154" class="pl-label">Mode button, D4</text>
@@ -587,6 +598,40 @@ const S = {
    cloud: { state: 'idle' }, source: null
 };
 const checks = store.get('sentinel.checks', {});
+// Null follows actual D3; a 0/1 override changes only the dashboard door indicator,
+// diagram and manual activity entries. Actual data, firmware, alerts and cloud remain untouched.
+const storedDoorManual = store.get('sentinel.doorManual', null);
+let doorManualState = storedDoorManual === 0 || storedDoorManual === 1 ? storedDoorManual : null;
+let manualDoorEvents = [];
+function diagramDoorValue() {
+  return doorManualState === null ? last()?.door : doorManualState;
+}
+function drawDoorOnPlan() {
+  const open = diagramDoorValue() === 1;
+  $('#planDoor').setAttribute('transform', open ? 'rotate(62 20 276)' : 'rotate(0 20 276)');
+  $('#planArc').style.opacity = open ? 1 : 0;
+  $('#planManualFlag').hidden = doorManualState === null;
+}
+function toggleDoorControl() {
+  const current = diagramDoorValue();
+  doorManualState = current === 1 ? 0 : 1;
+  store.set('sentinel.doorManual', doorManualState);
+  manualDoorEvents.unshift({t:new Date(),icon:'door',tone:'info',
+    title:`Door set to ${doorManualState === 1 ? 'open' : 'closed'}`,
+    sub:'Dashboard control (does not change magnetic reed input)'});
+  manualDoorEvents = manualDoorEvents.slice(0,8);
+  render();
+  toast(`Door ${doorManualState === 1 ? 'open' : 'closed'}`);
+}
+function resetDoorControl() {
+  doorManualState = null;
+  store.set('sentinel.doorManual', null);
+  manualDoorEvents.unshift({t:new Date(),icon:'door',tone:'info',
+    title:'Door restored to sensor input',sub:'Reading hardware D3 again'});
+  manualDoorEvents = manualDoorEvents.slice(0,8);
+  render();
+  toast('Door now follows hardware D3');
+}
 // Display-only intensity based on observed ADC endpoints (lower ADC = brighter).
 // Seven equal visual steps are used for the top-center classroom light cone.
 // No lux or brightness percentage is presented to users.
@@ -752,7 +797,7 @@ function computeEvents() {
       ev.push({ t: b.t, icon: 'bell', tone: ai.tone, title: ai.label, sub: 'Local alert code ' + b.alert });
     }
   }
-  return ev.reverse().slice(0, 8);
+  return ev.concat(manualDoorEvents).sort((a,b) => b.t - a.t).slice(0, 8);
 }
 const transitions = k => { let n = 0; for (let i = 1; i < S.samples.length; i++) if (S.samples[i][k] !== S.samples[i - 1][k]) n++; return n; };
 const rangeOf = k => { const v = S.samples.map(d => d[k]).filter(x => x != null); return v.length ? [Math.min(...v), Math.max(...v)] : null; };
@@ -859,9 +904,14 @@ function renderHeroStatus(alert, live) {
 function renderHero() {
   const L = last(); if (!L) return;
   const a = alertInfo(L.alert);
-  const open = L.door === 1, occ = !L.empty;
+  const doorValue = diagramDoorValue(), occ = !L.empty;
+  const manual = doorManualState !== null;
+  const doorName = doorValue == null ? 'Door reading unavailable' :
+    manual ? `Door ${doorValue === 1 ? 'open' : 'closed'}` : `Door reported ${doorValue === 1 ? 'open' : 'closed'}`;
+  const nextDoor = doorValue === 1 ? 'closed' : 'open';
   $('#heroLegend').innerHTML = [
-    `<span class="chip plain"><i style="--c:var(--info)"></i>Door reported ${L.door == null ? 'unknown' : open ? 'open' : 'closed'}</span>`,
+    `<button type="button" class="chip plain door-toggle" data-act="toggleDoor" aria-pressed="${manual}" aria-label="Set dashboard door to ${nextDoor}" title="Click to set dashboard door ${nextDoor}; hardware D3 is unaffected"><i style="--c:var(--info)"></i>${doorName}<span class="door-action" aria-hidden="true">✎</span></button>`,
+    ...(manual ? [`<button type="button" class="door-live-reset" data-act="resetDoor" title="Return to the magnetic reed input">Use sensor D3 · ${L.door === 1 ? 'open' : L.door === 0 ? 'closed' : 'unknown'}</button>`] : []),
     `<span class="chip plain"><i style="--c:var(--c-hum)"></i>Expected ${occ ? 'occupied' : 'empty'}</span>`,
     `<span class="chip plain"><i style="--c:var(--info)"></i>PIR ${L.pir === 1 ? 'Motion' : L.pir === 0 ? 'No motion reported' : 'No reading'}</span>`,
     `<span class="chip plain"><i style="--c:${a.color}"></i>Expected LED ${a.name}</span>`,
@@ -871,8 +921,7 @@ function renderHero() {
   // plan updates
   $('#planRoom').style.stroke = a.color;
   $('#planLed').style.color = a.color;
-  $('#planDoor').setAttribute('transform', open ? 'rotate(62 20 276)' : 'rotate(0 20 276)');
-  $('#planArc').style.opacity = open ? 1 : 0;
+  drawDoorOnPlan();
   $('#planPir').style.fill = L.pir === 1 ? 'var(--info)' : 'none';
   // The original top-center cone changes in ~14% intensity steps and fades
   // smoothly between steps. The rest of the classroom never gets a light wash.
@@ -896,8 +945,12 @@ function renderDevices() {
   const a = alertInfo(L.alert);
   const doorOk = !!checks.door;
   const devs = [
-    { icon: 'door', name: 'Door input', meta: 'Mini Reed on D3', state: L.door == null ? 'No reading' : L.door ? 'Reported open' : 'Reported closed',
-      note: doorOk ? 'Verified with a magnet' : 'Magnet test still pending', tone: 'info' },
+    { icon: 'door', name: 'Door state', meta: doorManualState === null ? 'Mini Reed on D3' : 'Dashboard control',
+      state: doorManualState === null ? (L.door == null ? 'No reading' : L.door ? 'Reported open' : 'Reported closed')
+        : (doorManualState === 1 ? 'Open' : 'Closed'),
+      note: doorManualState === null ? (doorOk ? 'Verified with a magnet' : 'Magnet test still pending')
+        : `Hardware D3 still reports ${L.door == null ? 'unknown' : L.door ? 'open' : 'closed'}`,
+      tone: 'info' },
     { icon: 'users', name: 'Classroom mode', meta: 'Physical button on D4', state: L.empty ? 'Expected empty' : 'Expected occupied',
       note: 'Expected state, not confirmed occupancy', tone: 'ok' },
     { icon: 'bulb', name: 'Local alert', meta: 'RGB LED and buzzer', state: a.label, note: 'Firmware code ' + (L.alert ?? '–') + ' · verify hardware visually', tone: a.tone },
@@ -913,7 +966,7 @@ function renderEvents() {
   const ev = computeEvents();
   $('#events').innerHTML = ev.length
     ? `<ul class="evlist">${ev.map(e => `<li class="ev" data-tone="${e.tone}"><span class="ev-ico">${ico(e.icon, 17)}</span><div><div class="ev-title">${e.title}</div><div class="ev-sub">${e.sub}</div></div><time>${fmtTime(e.t)}</time></li>`).join('')}</ul>`
-    : `<div class="empty">No state changes in the recent samples. Press the classroom mode button or open the door to create an event.</div>`;
+    : `<div class="empty">No recent changes. Use the mode button, test the reed sensor, or use the door control above.</div>`;
 }
 
 function buildCloudCard() {
@@ -1227,6 +1280,8 @@ document.addEventListener('click', async e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   switch (b.dataset.act) {
     case 'goto': location.hash = b.dataset.view; break;
+    case 'toggleDoor': toggleDoorControl(); break;
+    case 'resetDoor': resetDoorControl(); break;
     case 'theme': setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); break;
     case 'refresh': await poll(); toast(S.fetchErr ? 'Data feed unavailable' : 'Data refreshed'); break;
     case 'refreshCloud': await poll({checkCloud: true}); toast(cloudState() === 'error' ? 'Cloud feed unavailable' : 'Cloud status updated'); break;
